@@ -61,6 +61,7 @@
 .local/share/applications/mimeapps.list
 .local/share/claude/versions
 .local/share/direnv
+.local/share/GitKrakenCLI
 .local/share/nats
 .local/share/pnpm
 .local/share/rainfrog
