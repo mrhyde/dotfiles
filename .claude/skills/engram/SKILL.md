@@ -1,313 +1,299 @@
 ---
 name: engram
-description: This skill should be used when the user asks to "run an engram eval", "score an experiment", "compare experiments", "set a baseline", "estimate cost", "scaffold an engram project", "add a runner", "add a scorer", "add a transform", "reshape inputs or outputs per implementation", "explain results", "suggest improvements", or mentions engram concepts like workflows, implementations, runners, datasets, scorers, transforms, experiments, or baselines. Covers the engram CLI, the workflow/implementation/runner/transform/dataset/scorer data model, the run-score-compare pipeline, LLM-powered analysis, and project layout.
+description: This skill should be used when the user asks to "run an engram eval", "add a task", "add a variant", "add a check", "write a suite", "compare runs", "compare variants", "save a baseline", "set up engram in CI", "calibrate a judge", "promote failing cases", "import cases", "export traces", "scaffold an engram project", "explain a report", or mentions engram concepts like tasks, variants, suites, cases, checks, judges, trials, score sets, pass^k or baselines. Covers the engram CLI, engram.config.ts, the task/variant/suite/check data model, reading reports and lints, CI rules, and the engram-mcp, engram-skills and engram-otel packages.
 type: reference
 ---
 
-# Engram
+# engram
 
-Engram is a Python CLI framework for evaluating and comparing AI workflows across platforms. It separates *what a task is* (workflow) from *how it runs* (implementation + runner) and *how it is measured* (scorers + dataset labels), so the same workflow can be run on multiple platforms and scored on equal footing. Git is the version tracker; cost is a first-class metric alongside accuracy.
+engram is a TypeScript eval runner for LLM calls, MCP servers, Agent Skills and agents. Evals live in git as an
+`engram.config.ts` plus JSONL suites, runs are stored as files in `runs/`, and CI checks a run against a committed
+baseline. Node.js 26+, ESM only, built on the AI SDK (`ai`) and zod.
 
-## When to apply this skill
+## When to apply
 
-Apply this skill when working inside a project that contains an `engram.yaml`, or when the user asks to create one, run an eval, score results, compare runs, explain results, get suggestions, manage baselines, estimate cost, add a runner, or add a scorer. Prefer the CLI over poking at internal modules. For non-trivial changes to the data model or CLI surface, read `docs/spec.md` in the engram repo first.
+Apply inside a project with an `engram.config.ts`, or when the user wants to create one, run or compare evals, set up
+CI, or calibrate a judge. Use the CLI (`npx engram ...`) rather than calling internal modules. The package READMEs
+and `examples/*.md` in each package are the user-facing reference; read the relevant one before writing config.
 
-## Core mental model
+## Data model
 
-Five abstractions, each with a fixed home in the project tree:
+- **Config** (`engram.config.ts`): default export `{ tasks, models?, prices?, concurrency? }`.
+  - `models`: an AI SDK registry from `createProviderRegistry({ anthropic, openai })`. Needed for `ctx.model(id)`,
+    judges, classifiers and simulated users. Model ids are `provider:model`, such as `anthropic:claude-haiku-5-5`.
+  - `prices`: USD per million tokens keyed by model id: `{ input, output, cacheRead?, cacheWrite?, tiers? }`.
+  - `concurrency`: maximum concurrent calls per model id. `--concurrency` sets worker processes, a different thing.
+- **Task** (`task({...})`): `name`, `case` (zod schema extending `caseSchema`), `output` (zod schema), `suites`,
+  `variants` (name to variant), `checks` (function receiving typed check constructors), optional `setup`
+  (environment per trial) and `user` (simulated user for conversations).
+- **Case**: one line of a suite. Fields: `id`, `input`, `expected`, `rubric`, `fixtures`, `faults`, `scenario`,
+  `metadata`, `tags`, `split` (`dev`, `test`, `holdout`), `labelSource`, `origin`. Variants never see `expected`,
+  `rubric` or `metadata`. Each case has an input hash and a label hash: fixing a label keeps it paired with earlier
+  runs, changing the input makes it a new case.
+- **Suite**: a `.jsonl` file, a directory of `.json` files, or a `SuiteSource` loader `{ name, load }`.
+- **Variant**: one way to run the task. All variants of a task run on the same cases in one run.
+- **Check**: scores a stored trial. Returns scores with `pass`, optional `label`, `reason` and `source`.
+- **Run**: one task, its selected variants, `k` repeats per case. Each case x variant x repeat is a **trial**.
+- **Score set**: one scoring of a run, keyed by an id. `engram score` adds a new one without rerunning variants.
+- **Baseline**: `baselines/<task>.json`, committed, holds pass counts, configuration and cost per variant and case.
 
-- **Workflow** (`workflows/<name>/workflow.yaml`) — declares the input/output schema and which scorer is bound to each output field. Says nothing about *how* to run.
-- **Implementation** (`implementations/<name>/implementation.yaml`) — a concrete way to run a workflow on one platform (models, prompts, runner config). All implementations of the same workflow must produce output conforming to the workflow's shared output schema. That shared schema is what makes cross-platform comparison meaningful.
-- **Runner** — platform adapter invoked by name from `implementation.yaml` (`anthropic`, `anthropic-agent`, `openai`, `dynamiq`). Runners are registered in `engram/runners/registry.py`.
-- **Dataset** (`datasets/<name>/`) — inputs + optionally partial labels. Inputs can be text files, images (JPEG, PNG, GIF, WebP), or PDFs. Labels can be partial: unlabeled fields are skipped at scoring time, never counted as errors.
-- **Scorer** — pure function comparing predicted vs. expected for one field. Built-ins: `exact_match`, `fuzzy_match`, `set_match`, `contains`, `contains_all`, `contains_any`, `numeric_tolerance`. Projects can declare custom scorers by Python path in `workflow.yaml`.
-- **Transform** (optional, per-implementation) — Python callables that reshape `InputData` before the runner sees it and/or reshape the runner's output dict before scoring. Declared on the implementation, loaded from `implementations/<name>/transforms.py`. Lets one dataset feed multiple platforms whose inputs or outputs differ in shape without forking the dataset (forking would split experiment refs and block comparison).
-
-An **Experiment** is one (implementation, dataset) run. Each experiment gets a monotonic short ID (`#1`, `#2`, ...) for user-facing reference. Raw results, a frozen `ConfigSnapshot`, and (after scoring) an `eval.json` are written under `experiments/{experiment-id}/`. A one-line summary is appended to `experiments/experiments.jsonl` — that file is the queryable index of all runs.
-
-## Experiment references
-
-Experiments can be referenced by:
-
-- **Short ID**: `#1`, `#2`, etc. (assigned at run time, monotonically increasing)
-- **Recency**: `@` (most recent), `@~1` (previous), `@~N` (N runs back)
-- **Full ID**: `{impl}_{dataset}_{timestamp}` (filesystem handle, hidden from Rich display)
-
-Recency references (`@`, `@~N`) can be scoped with `--impl` and `--dataset` flags to resolve within a specific implementation or dataset. All commands that accept an experiment ID support all three forms. When an argument is omitted in an interactive terminal, commands offer arrow-key selection via questionary.
-
-Shell tab-completion is available for implementations, datasets, and experiment IDs (including `#N` and `@~N` forms).
-
-## The run → score → compare pipeline
-
-Running and scoring are deliberately separate commands so scorers and labels can be updated and re-applied without re-running the workflow.
-
-1. `engram run <implementation> --dataset <name>` — initialize the runner, snapshot config, iterate inputs, write per-example raw results. Supports text, image, and PDF inputs.
-2. `engram score <ref> [--save]` — apply bound scorers, compute per-field accuracy/precision/recall/F1 plus cost summary, write `eval.json`, append to the index. Omit `--save` for a dry run. `<ref>` can be `#N`, `@`, `@~N`, or a full ID.
-3. `engram compare <a> [<b>] [--against <id>] [--prompts]` — diff accuracy, cost, and config snapshots between two experiments. With a single ID, compares against the workflow baseline (errors if no baseline is set). Works across implementations because both produce the same workflow output schema. Interactive mode offers checkbox multi-select.
-
-## LLM-powered analysis
-
-Two commands use an LLM to analyze experiment results. Both require an `analysis:` block in `engram.yaml`:
-
-```yaml
-analysis:
-  model: claude-sonnet-4-6    # any Anthropic model
-  max_examples: 30            # cap on examples sent to the LLM (default 30)
-```
-
-- **`engram explain <ref> [<ref_b>]`** — analyzes a single experiment's results or compares two experiments, producing a markdown narrative of patterns, failure modes, and key observations. Results are cached per experiment directory; use `--no-cache` to re-run. Two-experiment mode produces a comparison analysis.
-- **`engram suggest <ref>`** — produces actionable improvement recommendations for an experiment (prompt changes, model swaps, scorer adjustments). Also cached per experiment.
-
-Both commands show estimated token count and cost before calling the LLM, with a confirmation prompt (skip with `-y`). In JSON mode (piped output), they emit structured JSON with the analysis text plus token/cost metadata.
-
-## Commands cheatsheet
-
-```sh
-# Project
-engram init                                   # scaffold project + classify example + sample dataset
-engram status                                 # overview of workflows, implementations, datasets
-
-# Runs
-engram run <impl> --dataset <name>            # run an eval; flags below
-#   -c / --concurrency N                      # worker count (default 5)
-#   -n / --limit N                            # subsample N inputs
-#   --sample-seed N                           # RNG seed for subsampling only (does NOT seed model sampling)
-#   -r / --repeat N                           # run each input N times for run-to-run noise metrics
-#   -l / --label "desc"                       # human-readable label for this run
-
-engram score <ref> [--save]                   # score; --save writes eval.json and appends to index
-engram compare <a> [<b>] [--against <id>] [--prompts]   # diff two runs; --prompts shows full prompt diffs
-
-# Analysis (requires analysis: block in engram.yaml)
-engram explain <ref> [<ref_b>] [-y] [--no-cache]   # LLM-powered explanation of results
-engram suggest <ref> [-y] [--no-cache]              # LLM-powered improvement recommendations
-
-# Baselines (workflow baseline vs. implementation reference — intentionally different lifecycles)
-engram baseline set <experiment-id>           # freeze the workflow baseline (rare; "where we started")
-engram baseline promote <experiment-id>       # advance the current reference for one implementation (routine)
-engram baseline show                          # show current baselines and references
-
-# Cost
-engram estimate <impl> --dataset <name>       # needs >=1 prior experiment for calibration
-
-# Experiment index
-engram experiments list                       # list runs from experiments.jsonl
-
-# Hosted-platform config (pull-edit-push-deploy; no-op for local implementations)
-engram config pull <impl>
-engram config diff <impl>
-engram config push <impl>
-engram config deploy <impl>
-engram config list
-```
-
-All commands that take an experiment reference accept `#N`, `@`, `@~N`, or the full ID. Recency refs can be scoped with `--impl`/`--dataset`. When arguments are omitted in an interactive terminal, arrow-key selection is offered.
-
-The CLI auto-detects TTY vs. pipe and switches between Rich tables and JSON log lines. Force JSON with `engram --json <subcommand>` when scripting.
+Trial `status` is `ok`, `error`, `infra_error` or `sim_error`. `stopReason` is `done`, `stopped`, `max_steps`,
+`max_turns`, `timeout`, `cost_limit` or `crash`. Infrastructure and simulator errors are left out of the pass rate
+and retried up to three attempts. Verdicts are `pass`, `fail`, `error` or `skipped`.
 
 ## Project layout
 
-```
-my-project/
-├── engram.yaml                     # project config (marks the project root)
-├── .env                            # API keys; loaded automatically from project root
-├── workflows/
-│   └── classify/
-│       ├── workflow.yaml           # schema + scorer bindings
-│       └── scorers.py             # optional custom scorers
-├── implementations/
-│   ├── classify-anthropic/
-│   │   ├── implementation.yaml     # platform, runner, model, runner_config, optional transform
-│   │   ├── prompts/system.md
-│   │   └── transforms.py          # optional: input/output reshape callables
-│   └── classify-openai/
-│       └── ...
-├── datasets/
-│   └── sample/
-│       ├── dataset.yaml
-│       ├── labels.json             # partial labels are fine
-│       └── inputs/                 # one file per example (text, images, or PDFs)
-└── experiments/                    # gitignored EXCEPT .gitignore + experiments.jsonl + baselines.json
-    ├── .gitignore
-    ├── experiments.jsonl           # append-only index
-    ├── baselines.json              # workflow baselines + impl references
-    └── {experiment-id}/
-        ├── results.json
-        ├── config-snapshot.json
-        ├── eval.json               # written by `score --save`
-        ├── explain.md              # cached `explain` output
-        └── suggest.md              # cached `suggest` output
+```text
+my-eval/
+  engram.config.ts
+  package.json          # optional "engram": { "nodeArgs": ["--import", "tsx"] }
+  suites/
+    tickets.jsonl
+  baselines/
+    tickets.json        # committed, written by `engram baseline save`
+  labels/               # human labels and judge calibration, committed
+  runs/                 # stored runs
+    <run-id>/           # run id: YYYYMMDD-HHMMSSmmm-xxxx (UTC)
+      meta.json
+      trials.jsonl      # compressed to trials.jsonl.zst when the run completes
+      cases.jsonl.zst   # copy of the cases the run used
+      scores/<score-set>.jsonl
+      scores/<score-set>.meta.json
+  .cache/judge/         # cached judge verdicts, rescoring the same trials costs nothing
 ```
 
-Three subtleties worth knowing:
+Node.js loads `engram.config.ts` without a build step: import local files with their `.ts` extension. Imports
+without an extension or path aliases need tsx via `nodeArgs` in `package.json` or `--node-args="--import tsx"`.
 
-- `experiments/` is gitignored but `experiments.jsonl`, `baselines.json`, and the directory's own `.gitignore` are deliberately tracked. Don't "fix" that.
-- Labels in `labels.json` accept either a `{filename: {labels}}` dict **or** an array of `{filename, ...labels}` objects. Both formats coexist intentionally; don't collapse them.
-- The pricing table is cached at `~/.engram/cache/pricing.json` — *outside* the project, which is why there's no project-local `.engram/` ignore.
+## Commands
 
-## Running engram from source vs. installed
-
-- **Installed user-wide** (recommended for normal use): `uv tool install git+https://github.com/2BAD/engram`, then `engram <subcommand>`. Upgrade with `uv tool upgrade engram`.
-- **From source** inside the engram repo itself: use `uv run engram <subcommand>`. Project chores run via `poe` under `uv`, never bare `python`/`pip`:
-  - `uv sync` — install deps
-  - `uv run poe test` | `coverage` | `lint` | `format` | `typecheck`
-  - `uv run pytest tests/test_scoring.py::test_name` — single test
-- Python **3.14+** is required. Lint and format both go through `ruff` (configured in `ruff.toml`, not `pyproject.toml`). Type checking uses `ty` (Astral), not mypy.
-
-## Working with runners
-
-Built-in runners and what they expect:
-
-| Runner            | Platform                  | Key config                                                |
-| ----------------- | ------------------------- | --------------------------------------------------------- |
-| `anthropic`       | Anthropic Messages API    | `api_key_env`, `model`, `max_tokens`, `temperature`       |
-| `anthropic-agent` | Local Python agent        | `api_key_env`, `model`, `entry_point: file.py:func`       |
-| `openai`          | OpenAI Chat Completions   | `api_key_env`, `model` (uses JSON mode for reliable output) |
-| `dynamiq`         | Dynamiq hosted platform   | `app_id`, `access_key_env`; `config_management.mode: pull-push` |
-
-All runners accept image (JPEG, PNG, GIF, WebP) and PDF inputs alongside text. The `InputData` model (`engram/models/input.py`) handles binary detection and base64 encoding; runners format these into platform-specific message structures (Anthropic image/document blocks, OpenAI image_url/file content parts).
-
-Defaults and traps:
-
-- Runner temperature defaults to **0**. Raise it only for creative tasks.
-- `--sample-seed` seeds *dataset subsampling only*. It does not make model sampling deterministic.
-- Dynamiq returns double-wrapped output (`{"output": {"output": {...}}}`). `runners/dynamiq.py` unwraps it so scorers see fields at the top level. **Do not reintroduce the wrapper.**
-- Before launching workers, the run command preflights `required_env_vars(impl_config)` and fails fast with a friendly message if any are missing. Keep keys in the project `.env` — it's loaded automatically from the project root.
-
-Adding a new platform: implement the `Runner` ABC in `engram/runners/base.py` (`trigger`, `snapshot_config`, optional `estimate_cost`) and register it in `_RUNNERS` in `engram/runners/registry.py`. The `trigger` method receives an `InputData` object that may be text or binary.
-
-## Transforms: per-implementation input/output reshaping
-
-Transforms solve the case where one canonical dataset has to feed multiple implementations whose platforms expect different input shapes or emit different output shapes. Without transforms the workaround is to fork the dataset, which splits experiment ids and breaks `compare`. Declare transforms on the implementation, and the canonical dataset stays shared.
-
-```yaml
-# implementations/<name>/implementation.yaml
-transform:
-  input: transforms.shape_input     # optional
-  output: transforms.shape_output   # optional
+```sh
+npx engram init <template>      # extraction, mcp-selection, mcp-agent, skill-trigger, skill-uplift
+npx engram validate             # load config and every suite, list invalid case lines
+npx engram variant check --variant baseline --case double-charge   # one case, nothing stored
+npx engram run                  # run, store, score and print the report
+npx engram score @              # rescore a stored run with the current checks
+npx engram show @               # print a scored run's report
+npx engram compare 4 7          # two runs, case by case, paired test
+npx engram compare @ --variant baseline --variant candidate        # two variants of one run
+npx engram ci @ --must-pass tag:critical --junit engram.xml --markdown engram.md
+npx engram baseline save        # latest scored run to baselines/<task>.json
+npx engram cases import rows.jsonl --to suites/tickets.jsonl
+npx engram cases promote @ --to suites/promoted.jsonl
+npx engram label @ --check polite
+npx engram judge calibrate polite
+npx engram export @ --failed --endpoint http://localhost:4318
+npx engram list
+npx engram schema
 ```
 
-Both entries are `module.function` paths resolved relative to the implementation directory (so the file above is `implementations/<name>/transforms.py`). Both are independently optional.
+Run references: `#N`, `N`, `@` (latest) or the full run id. `score`, `show` default to `@`.
 
-Signatures (kept deliberately narrow):
+Common options: `--config <file>`, `--runs <dir>`, `--concurrency <n>` (worker processes, default 4),
+`--node-args=<args>`, `--json` (also automatic when stdout is not a terminal).
 
-- **`input(inp: InputData) -> InputData`** — runs before `runner.trigger`. Return a new `InputData` (use `dataclasses.replace` — see `engram/models/input.py`). The original `filename` is what ends up on the `RunResult`, regardless of what the transform does; `result.input_file` is set from the pre-transform input.
-- **`output(output: dict) -> dict`** — runs after `runner.trigger` on `result.output`. Used to normalize platform quirks back into the workflow's canonical schema so scorers see consistent fields across implementations.
+`run` options:
 
-Traps and guarantees:
-
-- **Output transform only runs on `status == 'succeeded'`.** Failed runner calls reach scoring with their empty output intact — don't rely on the output transform to populate error payloads.
-- **Transform exceptions are caught by the run loop** and marked as failed results (same path as runner exceptions), so a buggy transform won't crash the eval.
-- **Snapshot records both refs** in `ConfigSnapshot.transform`, and `engram compare` surfaces transform drift between two experiments — including when only one side has a transform. Cross-impl comparisons stay honest.
-- **Platform wire-format quirks stay in the runner, not the transform.** Example: Dynamiq's `{"output": {"output": {...}}}` unwrap lives in `runners/dynamiq.py`. Transforms are for implementation-level semantic reshaping, not per-platform protocol stripping.
-
-## Scoring and repeat-aware metrics
-
-Scorers are pure functions bound per-field in `workflow.yaml`:
-
-```yaml
-scorers:
-  topic: exact_match
-  sentiment: exact_match
-  summary: contains_all              # all expected substrings must appear
-  keywords: contains_any             # at least one expected substring must appear
-  confidence: numeric_tolerance(0.1)
-  outcome: scorers.normalize_outcome # project-local custom scorer
+```text
+--task <name>        default: the only task
+--variant <name>     repeatable, default all
+-k <n>               repeats per case, default 3; keep 3+ for agents
+--seed <n>           run seed, default 0
+--timeout <ms>       per trial, default 120000
+--case / --tag / --split / --limit   case selection; holdout runs only with --split holdout
+--label <text>       name shown in reports
+--max-cost <usd>     stop starting trials and scores at this cost
+--resume <run>       run missing trials and rerun infrastructure errors
+--failed             only cases that failed in the task's latest scored run
 ```
 
-Built-in scorers:
+`--failed` runs report each case as "was 0/3, now 2/3" with no pass rate. `compare`, `ci` and `baseline save`
+refuse them, because cases picked for failing pass more often on a rerun by chance.
 
-| Scorer                   | Behavior                                                                 |
-| ------------------------ | ------------------------------------------------------------------------ |
-| `exact_match`            | Case-insensitive string equality after stripping whitespace              |
-| `fuzzy_match`            | SequenceMatcher similarity >= threshold (default 0.8)                    |
-| `set_match`              | Unordered set equality for list-valued fields                            |
-| `contains`               | Predicted contains expected substring (case-insensitive)                 |
-| `contains_all`           | Predicted contains all expected substrings (list or comma-separated)     |
-| `contains_any`           | Predicted contains at least one expected substring                       |
-| `numeric_tolerance(N)`   | Predicted within N% of expected (default 0.1 = 10%)                     |
+`compare` options: `--variant` twice (baseline then candidate; once picks the same variant in both runs),
+`--score-sets <a>,<b>` compares two scorings of one run verdict by verdict. Runs with no shared cases (two windows of
+production traces) get an unpaired test and the `unpaired-compare` lint.
 
-Custom scorers are plain Python functions of `(predicted, expected) -> bool`, referenced by Python path. Declare them in `workflows/<name>/scorers.py` and reference them by dotted path from `workflow.yaml`.
+## Reading a report
 
-When an experiment was run with `--repeat N` (N >= 2), each field's metrics also carry:
+```text
+baseline
+  pass rate 100.0% [34.2%, 100.0%] (wilson, 2 cases)  smallest detectable change 132.0 pp
+  pass^3 100.0%  pass@1 100.0%  gap 0.0 pp  consistency 100.0%  flaky 0 cases
+  completion 100.0% (done 6)
+  topic: 100.0%  (pass 6, fail 0, error 0, skipped 0)
+lints
+  saturated-suite: ...
+```
 
-- **`mean_agreement_rate`** — per-input fraction of repeats matching the modal answer, averaged across inputs. Bounded `[1/K, 1]` where K is label space size. Intuitive but uncorrected for chance.
-- **`majority_rate`** — fraction of inputs where strictly more than half the successful repeats agreed. Only defined for N >= 3.
-- **`fleiss_kappa`** — Fleiss (1971) chance-corrected inter-repeat agreement, range `[-1, 1]`. The standard inter-rater reliability metric for categorical data; comparable across fields with different label-space sizes.
-- **`accuracy_stdev`** — stdev of per-repeat field accuracies. The "noise floor" — how much the headline number jitters run-to-run. Used by noise-aware baseline gating to distinguish real regressions from natural variance.
+- Every pass rate has an interval. "smallest detectable change" is the difference the suite can resolve; a smaller
+  difference between variants is noise. Add cases or repeats before acting on it.
+- `pass@1` is the mean per-case pass rate. `pass^k` is the estimated chance that all k repeats of a case pass,
+  averaged over cases. `gap` is the difference; a large gap means the variant is unreliable even when it can solve
+  the case.
+- `consistency` is the mean share of repeats that agree with the case's majority result. `flaky` counts cases with
+  both passes and fails. `variance from repeats`, when shown, is the share of variance that comes from repeats
+  rather than cases.
+- Per-check lines show pass, fail, error and skipped counts.
 
-For non-categorical fields (numeric, fuzzy text), `fleiss_kappa` and `majority_rate` are `None`; only `mean_agreement_rate` and `accuracy_stdev` are meaningful. Single-repeat experiments leave all four as `None` and the display layer hides the columns.
+Lints describe problems with the eval itself: `single-repeat-agent`, `same-family-judge`, `model-alias`,
+`uncalibrated-judge`, `weak-judge`, `same-family-simulator`, `saturated-suite`, `cases-never-fail`,
+`low-consistency`, `long-tail-steps`, `holdout-used`, `silver-labels`, `runtime-changed`, `limits-changed`,
+`simulator-changed`, `unpaired-compare`, `checks-changed`, `cost-per-pass-up`. Fix the cause rather than hiding the
+lint. No engram default may trigger a lint.
 
-## Config management lifecycle
+## Variants
 
-- **Hosted platforms** (`config_management.mode: pull-push`) follow pull -> edit -> diff -> push -> deploy. Sync is *selective*: only editable parts (models, prompts) mirror locally; structural metadata stays on the remote. `engram config push` does fetch-patch-save — don't replace the whole remote definition.
-- **Local implementations** (API and agent; `mode: local`) have no remote. The local files *are* the config. Editing a prompt file or changing a model in the YAML is the config change.
+```ts
+import { commandVariant, fromFunction, type Variant } from '@2bad/engram'
+import { generateText, type ModelMessage } from 'ai'
 
-Either way, every `engram run` captures an immutable `ConfigSnapshot` at trigger time (`engram/models/config_snapshot.py`). That is what `compare` diffs against — so a later config edit never changes what a past experiment recorded.
+const oneTurn = fromFunction<{ text: string }, string>(async (ctx) => {
+  const result = await generateText({ model: ctx.model('anthropic:claude-haiku-5-5'), prompt: ctx.input.text })
+  return result.text
+})
 
-## Baselines: two verbs, two lifecycles
+const session: Variant<string, string> = {
+  start: async (ctx) => {
+    const messages: ModelMessage[] = []
+    return {
+      send: async (message) => {
+        messages.push({ role: 'user', content: String(message) })
+        const result = await generateText({ model: ctx.model('anthropic:claude-haiku-5-5'), messages })
+        messages.push(...result.responseMessages)
+        return { output: result.text }
+      },
+      close: async () => {}
+    }
+  }
+}
 
-These look similar but mean different things:
+const program = commandVariant({ cmd: ['python', 'agent.py'] })
+```
 
-- **`engram baseline set <id>`** — writes the **workflow baseline**, the frozen anchor for a workflow. One per workflow. Meant to be used rarely. Answers "how far have we come from where we started?". Cross-implementation by design.
-- **`engram baseline promote <id>`** — advances the **implementation reference**, the current accepted state for one implementation. One per (workflow, implementation). Meant to be used routinely as new runs are accepted. Answers "did the latest change regress this implementation?".
+- `fromFunction` is a one-turn session. A session gets one `send` per turn; return `done: true` to end.
+- `commandVariant` runs any program: case input as one JSON document on stdin, output as one JSON document on
+  stdout, logs on stderr, non-zero exit fails the trial. Env: `ENGRAM_SEED`, `ENGRAM_FIXTURES` (path to JSON),
+  `ENGRAM_TURN`. From turn 2, stdin is `{ history: [{ user, reply }], message }`. The program gets `OTEL_*` variables
+  and engram records its OpenTelemetry GenAI traces, so an instrumented program needs no engram code.
+- Configuration (models, parameters, system prompt, tool definitions) is recorded from the model calls, not
+  declared. The optional `describe` argument covers what engram cannot see: `runtime`, `components`, `limits`.
+- Trial context: `ctx.input`, `ctx.fixtures`, `ctx.model(id)` (records usage, cost, retries), `ctx.tools` (from
+  `setup`), `ctx.record(span)`, `ctx.audit(record)`, `ctx.snapshot(name, value)`, `ctx.stop(reason)`, `ctx.seed`,
+  `ctx.now()` (starts 2025-01-01T00:00:00Z, +1s per call), `ctx.id()` (seeded ids), `ctx.signal`.
+- Always pass models through `ctx.model(id)`; a model built outside it is not recorded or priced.
 
-Both verbs infer the workflow (and `promote` also infers the implementation) from the experiment ID — the user never types either by hand. Baselines and references live in a single `experiments/baselines.json` file keyed by workflow name, git-tracked alongside `experiments.jsonl`.
+## Checks
 
-## Conventions to respect when editing the engram repo
+`checks: ({ expect, judge, ... }) => [...]` receives constructors typed for the task's case and output:
 
-Follow these to avoid reworking PRs:
+```text
+expect(key?, { scorer? })              whole output vs expected, or output[key] vs expected[key]
+outputContains / outputNotContains     text or list (all / none)
+snapshotMatches(name, predicate?)      snapshot vs expected[name], partial object match
+called / notCalled                     tool or list of tools
+calledWith(tool, (args, case) => bool)
+callOrder([tools])
+policy({ allow, deny, args, order })
+recovery()                             a later call to each faulted tool succeeded, diagnostic
+judge({ name, model, rubric, view?, labels?, passLabels?, spans?, turns? })
+classifier({ name, model, labels, passLabels })
+ensemble({ name, rule: 'majority' | 'all' | 'any' }, [checks])
+```
 
-- **Routing output:** the CLI auto-switches between Rich and JSON via `engram/observability/output_mode.py`. Do not `print(...)` directly — route through `engram/display/` and `engram/observability/`.
-- **Ruff config lives in `ruff.toml`**, not `pyproject.toml`. The ruleset is broad; check `lint.ignore` before adding `# noqa`.
-- **Single quotes, 120-char lines, 2-space indents.**
-- **`docs/spec.md`** is a local working spec (not git-tracked). Update it when making non-trivial changes to the data model or CLI surface. Its untracked status is expected — do not flag it.
-- **Labels loader** accepts both dict and array formats. Don't normalize one away.
-- **Dynamiq output unwrapping** stays in `runners/dynamiq.py`. Don't move it upstream into scorers.
-- **Read the existing command before adding a new one.** CLI commands live under `engram/cli/commands/` and are wired up in `engram/cli/__init__.py`.
-- **Interactive prompts** use questionary (arrow-key selection). CLI commands should fall back to interactive pickers when arguments are omitted and stdin is a TTY. See `engram/cli/prompts.py` for helpers.
-- **Shell completions** are provided via `engram/cli/completions.py`. When adding a new command that takes implementations, datasets, or experiment IDs as arguments, wire up the `autocompletion` parameter on the typer Argument/Option.
+- A trial passes when every required check passes. Code checks are required by default. Judges, classifiers,
+  `recovery` and per-span judges are diagnostic: reported, never failing a trial, until `required: true`.
+- Set `required: true` on a judge only after calibration against human labels (`engram label`, 30+ trials, then
+  `engram judge calibrate`). Required judges without calibration or with low kappa get lints.
+- A missing label skips the case for that check; it never counts as a failure.
+- Functions of the case: `called((testCase) => ...)` reads the expectation per case; `undefined` skips. Two checks of
+  the same kind taking functions need distinct `name`s.
+- `needs: ['answer']` skips a check when a named check did not pass (put cheap checks before judges).
+- `group` sets a report heading (`outcome`, `process`, `risk`). `version` must change when a check's meaning or
+  function changes; scoring then writes a new score set.
+- Tool checks read audit records when the trial has them and the trace otherwise; the report names trace-only checks.
+- Custom check: `{ name, run: (trial, testCase) => [{ name, pass, source: { kind: 'code' } }] }`. Set `expectedKey`
+  when it reads one key of `expected` so `validate` can name bad cases.
+- `engram score` reruns the current checks over stored trials. Change checks, then rescore instead of rerunning.
+
+## Environments, faults, conversations
+
+- `setup(fixtures, ctx)` returns `{ tools, snapshot?, dispose? }` before every trial. Tools calls are audit records.
+  `initial` snapshot after setup, `final` after the variant ends (also on failure). A failing setup is `infra_error`.
+- `faults` on a case: `{ tool, call: 1 | '*', throw: 'msg' }` or `{ ..., returns: value }`. Fault trials count in
+  the pass rate.
+- `scenario: { script?: string[], instructions?: string, maxTurns }` makes a case a conversation; `input` is the
+  first user message. `instructions` needs `user: simulatedUser({ model })` on the task. Reaching `maxTurns` reports
+  `max_turns` and does not count as completed. Simulator failures are `sim_error`; above 5% the variant is invalid.
+- `judge({ turns: {} })` judges each turn; `spans: { filter }` judges each matching span.
+- `createWorkspace(files)` gives a temp directory with `diff()` and `dispose()`.
+
+## CI and baselines
+
+```sh
+npx engram run --label "$GITHUB_SHA"
+npx engram ci @ --must-pass tag:critical --junit engram.xml --markdown engram.md
+```
+
+Rules: `--must-pass tag:<tag>`, `--margin <f>` (default 0.05 below baseline per variant), `--max-cost-increase <f>`,
+`--max-infra <f>` (default 0.05), `--min-kappa <f>`. Exit code 1 when a rule fails, also when a variant is missing
+from the baseline or the baseline was scored with other checks. `--baselines <dir>` moves the baseline directory.
+
+Save the baseline again (`engram baseline save`, commit `baselines/<task>.json`) in the pull request that changes
+results on purpose. `baseline save` refuses runs that are unscored, stopped early or `--failed`.
+
+## Packages
+
+- `@2bad/engram-mcp`: `mcpTools(ctx, { server, recording?, descriptions? })` gives audited MCP tools for an AI SDK
+  agent (audit source `mcp:<name>`). `toolSelectionVariant({ server, model, descriptions? })` scores tool choice with
+  `expect('tool')` (`none` when no tool fits). `recording: { file, mode: 'record' | 'replay', miss?, ignore? }`
+  replays calls offline. `engram-mcp-proxy --name <n> --audit <file> -- <cmd>` audits agents that start their own
+  servers; read records back with `readAuditFile` and `ctx.audit`.
+- `@2bad/engram-skills`: `skillVariant({ skillsDir, target, mode: 'off' | 'on' | 'forced', model, maxTurns?,
+  stopAtFirstDecision? })` on the Claude Agent SDK. Output `{ text, loadedSkills, decision }`. Trigger evals compare
+  `decision` with `expected.triggers`; other skills in `skillsDir` are distractors. Uplift compares `off` vs `on`
+  (what the skill adds) and `on` vs `forced` (loss from not loading it); workspace changes are in the
+  `workspace.diff` snapshot. Needs `ANTHROPIC_API_KEY`.
+- `@2bad/engram-otel`: `fromTraces({ files, name?, sample?, limit?, redact?, input?, output? })` returns
+  `{ suite, variant }` built from OTLP JSON traces and logs. Traces sharing `gen_ai.conversation.id` become one
+  multi-turn trial. No labels, so use label-free checks (policy, judges). Compare windows with `compare` (unpaired).
 
 ## Typical workflows
 
-**Scaffold and try the sample project:**
+New eval:
+
 ```sh
-engram init
-cp .env.example .env       # paste ANTHROPIC_API_KEY / OPENAI_API_KEY
-engram status              # verify both impls load
-engram run classify-anthropic --dataset sample
-engram run classify-openai --dataset sample
-engram score #1 --save
-engram score #2 --save
-engram compare #1 #2
+npx engram init extraction
+npx engram validate
+npx engram variant check
+npx engram run
 ```
 
-**Iterate on a prompt and measure the delta:**
+Try a prompt change: add a second variant to the task, then
+
 ```sh
-# edit implementations/classify-anthropic/prompts/system.md
-engram run classify-anthropic --dataset sample --label "prompt-v2"
-engram score @ --save
-engram compare @                               # compares against workflow baseline
-engram compare @ --prompts                     # include full prompt diffs
-engram baseline promote @                      # if the new run is accepted
+npx engram run -k 5
+npx engram compare @ --variant baseline --variant candidate
 ```
 
-**Analyze results with LLM:**
-```sh
-engram explain @                               # explain the most recent experiment
-engram explain #3 #5                           # compare two experiments
-engram suggest @                               # get improvement recommendations
-```
+Read the fixed and broken cases, configuration changes and cost per passing trial. Trust a difference only when it
+exceeds the smallest detectable change.
 
-**Measure run-to-run noise before trusting a headline number:**
-```sh
-engram run classify-anthropic --dataset sample --repeat 5
-engram score @ --save
-# read accuracy_stdev and fleiss_kappa in the repeat-aware metrics
-```
+Grow the suite from failures: `engram cases promote @ --to suites/promoted.jsonl`, add labels and fixtures that
+`validate` asks for, tag must-never-fail cases `critical`. Keep a capability suite of hard cases and a regression
+suite that must keep passing.
 
-**Estimate cost before a large run:**
-```sh
-engram estimate classify-anthropic --dataset big-unlabeled
-# requires at least one prior experiment on this implementation for calibration
-```
+## Working on the engram repo
+
+- pnpm workspace: `packages/engram`, `engram-mcp`, `engram-skills`, `engram-otel`. Sources in `source/`, imports
+  through `~/` with `.ts` extensions.
+- `pnpm test`, `pnpm test:unit`, `pnpm test:integration`, `pnpm check` (oxlint, oxfmt, tsc), `pnpm fix`. Tests are
+  Vitest files named `*.unit.test.ts` or `*.integration.test.ts` next to the source.
+- CLI commands are in `source/cli/main.ts` (usage text and the `commands` map) and `source/cli/*.ts`. A new option
+  goes in the `options` of `source/cli/context.ts` and in the usage text.
+- Lints live in `source/lints.ts`. Stored file formats have zod schemas in `source/store.ts`, `trial.ts`,
+  `score.ts` and `case.ts`, exported through `jsonSchemas()`.
+- When a stored format changes, bump its schema version and fail old runs with a message to rerun; no migrations,
+  shims or legacy branches.
+- Domain code (MCP, skills, vendors) belongs in packages, not core.
+- Update the package README and `examples/*.md` with any user-facing change.
