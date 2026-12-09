@@ -7,6 +7,7 @@
       bat
       bc
       cloc
+      cmake
       curl
       dnsutils
       eza
