@@ -1,7 +1,7 @@
 _: {
   xdg.configFile."ghostty/config".text = ''
     # theme
-    theme = Monokai Remastered
+    theme = Monokai Pro
 
     # fonts
     font-family = MesloLGS Nerd Font
