@@ -20,7 +20,6 @@ in
       nano
       ngrok
       (wrapWithNixGL chromium "chromium")
-      (wrapWithNixGL gitkraken "gitkraken")
     ];
   };
 

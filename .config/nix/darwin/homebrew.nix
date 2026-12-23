@@ -21,7 +21,6 @@
 
       # dev
       "ghostty"
-      "gitkraken"
       "http-toolkit"
       "mitmproxy"
       "ngrok"
